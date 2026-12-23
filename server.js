@@ -94,7 +94,9 @@ app.post("/api/youtube", async (req, res) => {
 
     if (!result.playable) {
       return res.status(422).json({
-        error: "This video is private, age-restricted, or unavailable. Try another link.",
+        error: result.blocked
+          ? "YouTube blocked this server request. Try again or paste the transcript using Paste Text."
+          : "This video is private, age-restricted, or unavailable. Try another link.",
       });
     }
     if (!result.hasCaptions) {
@@ -355,7 +357,14 @@ const YOUTUBE_CLIENTS = [
 ];
 
 async function fetchYoutubeTranscript(videoId) {
-  const result = { title: "", text: "", language: "", playable: false, hasCaptions: false };
+  const result = {
+    title: "",
+    text: "",
+    language: "",
+    playable: false,
+    hasCaptions: false,
+    blocked: false,
+  };
 
   for (const client of YOUTUBE_CLIENTS) {
     try {
@@ -373,7 +382,15 @@ async function fetchYoutubeTranscript(videoId) {
       if (!playerRes.ok) continue;
 
       const data = await playerRes.json();
-      if (data?.playabilityStatus?.status !== "OK") continue;
+      const status = data?.playabilityStatus?.status;
+      if (status !== "OK") {
+        const reason = data?.playabilityStatus?.reason || "";
+        console.warn(`YouTube ${client.clientName} status=${status}: ${reason}`);
+        if (status === "LOGIN_REQUIRED" || /bot|sign in/i.test(reason)) {
+          result.blocked = true;
+        }
+        continue;
+      }
       result.playable = true;
       result.title ||= data?.videoDetails?.title || "";
 
@@ -394,7 +411,65 @@ async function fetchYoutubeTranscript(videoId) {
     }
   }
 
+  if (!result.text && process.env.SUPADATA_API_KEY) {
+    const fallback = await fetchYoutubeTranscriptViaSupadata(videoId);
+    if (fallback) {
+      result.playable = true;
+      result.hasCaptions = fallback.hasCaptions;
+      result.text = fallback.text;
+      result.language = fallback.language;
+      result.title ||= (await fetchYoutubeTitle(videoId)) || "";
+      result.blocked = false;
+    }
+  }
+
   return result;
+}
+
+async function fetchYoutubeTranscriptViaSupadata(videoId) {
+  try {
+    const res = await fetch(
+      `https://api.supadata.ai/v1/youtube/transcript?videoId=${encodeURIComponent(videoId)}&text=true`,
+      {
+        headers: { "x-api-key": process.env.SUPADATA_API_KEY },
+      }
+    );
+    if (res.status === 404) {
+      return { hasCaptions: false, text: "", language: "" };
+    }
+    if (!res.ok) {
+      console.warn(`Supadata transcript failed: HTTP ${res.status}`);
+      return null;
+    }
+    const data = await res.json();
+    const raw = Array.isArray(data?.content)
+      ? data.content.map((c) => c?.text || "").join(" ")
+      : String(data?.content || "");
+    const text = normalizeText(raw);
+    return {
+      hasCaptions: text.length > 0,
+      text,
+      language: String(data?.lang || ""),
+    };
+  } catch (error) {
+    console.warn("Supadata transcript request failed:", error.message);
+    return null;
+  }
+}
+
+async function fetchYoutubeTitle(videoId) {
+  try {
+    const res = await fetch(
+      `https://www.youtube.com/oembed?url=${encodeURIComponent(
+        `https://www.youtube.com/watch?v=${videoId}`
+      )}&format=json`
+    );
+    if (!res.ok) return "";
+    const data = await res.json();
+    return String(data?.title || "").trim();
+  } catch {
+    return "";
+  }
 }
 
 function pickCaptionTrack(tracks) {
